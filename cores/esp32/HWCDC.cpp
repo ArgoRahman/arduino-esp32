@@ -209,6 +209,16 @@ static void hw_cdc_reset_session(void) {
   connected = false;
 }
 
+// Poll the raw IN-token status instead of taking an interrupt per host token.
+// Caller must hold hw_cdc_tx_mux so sampling stays ordered with DTR/line-coding
+// and BUS_RESET handlers that clear the same latch.
+static inline void hw_cdc_sample_in_token_locked(int64_t now) {
+  if (usb_serial_jtag_ll_get_intraw_mask() & USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1) {
+    usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1);
+    last_in_token_us = now;
+  }
+}
+
 // Task-side first-packet kick. begin() clears IN_EMPTY while the FIFO is
 // already empty; enabling the IRQ then does nothing until the FIFO goes
 // non-empty and empty again. After esptool there is no BUS_RESET in the new
@@ -265,21 +275,14 @@ static void hw_cdc_isr_handler(void *arg) {
   arduino_hw_cdc_event_data_t event = {0};
   usbjtag_intr_status = usb_serial_jtag_ll_get_intsts_mask();
 
-  // Record the poll first. A DTR edge in this same ISR must stay newer than
-  // this token so a closing edge is not immediately treated as open.
-  if (usbjtag_intr_status & USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1) {
-    portENTER_CRITICAL_ISR(&hw_cdc_tx_mux);
-    last_in_token_us = esp_timer_get_time();
-    portEXIT_CRITICAL_ISR(&hw_cdc_tx_mux);
-    usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1);
-  }
-
 #ifdef USB_SERIAL_JTAG_DTR_CHG_INT_ENA
   if (usbjtag_intr_status & (USB_SERIAL_JTAG_DTR_CHG_INT_ST | USB_SERIAL_JTAG_SET_LINE_CODE_INT_ST)) {
-    // Edge only: the register map has no live DTR level. The edge invalidates
-    // tokens from before it. The next IN token, if the host keeps polling,
+    // Edge only: the register map has no live DTR level. Clear any latched raw
+    // IN token before stamping the edge so a closing edge is not defeated by a
+    // token that arrived earlier. The next IN token, if the host keeps polling,
     // is what marks the port open again.
     portENTER_CRITICAL_ISR(&hw_cdc_tx_mux);
+    usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1);
     line_event_us = esp_timer_get_time();
     portEXIT_CRITICAL_ISR(&hw_cdc_tx_mux);
   }
@@ -390,6 +393,9 @@ static void hw_cdc_isr_handler(void *arg) {
     usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_BUS_RESET);
     arduino_hw_cdc_event_post(ARDUINO_HW_CDC_EVENTS, ARDUINO_HW_CDC_BUS_RESET_EVENT, &event, sizeof(arduino_hw_cdc_event_data_t), &xTaskWoken);
     portENTER_CRITICAL_ISR(&hw_cdc_tx_mux);
+    // Drop any raw IN token latched before the reset so it cannot be sampled
+    // as a post-reset poll.
+    usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1);
     tx_stash_len = 0;
     // A USB reset is shorter than the 20 ms recent-token window. Drop the
     // pre-reset burst so C3/S3 cannot reopen from it. DTR chips still require
@@ -457,6 +463,7 @@ bool HWCDC::isCDC_Connected() {
   bool open = false;
   portENTER_CRITICAL_SAFE(&hw_cdc_tx_mux);
   now = esp_timer_get_time();
+  hw_cdc_sample_in_token_locked(now);
   token_us = last_in_token_us;
   const bool prev_connected = connected;
   const bool live_tx = last_tx_taken_us != 0;
@@ -522,8 +529,8 @@ bool HWCDC::isCDC_Connected() {
 }
 
 // Whether queued output can still reach the host: the port is open, or the host polled the IN
-// endpoint within HWCDC_TOKEN_RECENT_US (the ISR stamps each IN token) without an unplug,
-// bus reset, or newer DTR/line-coding event invalidating it.
+// endpoint within HWCDC_TOKEN_RECENT_US without an unplug, bus reset, or newer DTR/line-coding
+// event invalidating it.
 static bool hw_cdc_host_taking_data(void) {
   if (HWCDC::isConnected()) {
     return true;
@@ -537,6 +544,8 @@ static bool hw_cdc_host_taking_data(void) {
   }
 #endif
   portENTER_CRITICAL_SAFE(&hw_cdc_tx_mux);
+  const int64_t now = esp_timer_get_time();
+  hw_cdc_sample_in_token_locked(now);
   const int64_t token_us = last_in_token_us;
 #ifdef USB_SERIAL_JTAG_DTR_CHG_INT_ENA
   const int64_t line_us = line_event_us;
@@ -547,7 +556,7 @@ static bool hw_cdc_host_taking_data(void) {
     return false;
   }
 #endif
-  return token_us != 0 && (esp_timer_get_time() - token_us) <= HWCDC_TOKEN_RECENT_US;
+  return token_us != 0 && (now - token_us) <= HWCDC_TOKEN_RECENT_US;
 }
 
 static void flushTXBuffer(const uint8_t *buffer, size_t size) {
@@ -729,8 +738,7 @@ void HWCDC::begin(unsigned long baud) {
   usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_LL_INTR_MASK & ~USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT);
   hw_cdc_set_connected(false);
   hw_cdc_reset_session();
-  intr_mask =
-    USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY | USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT | USB_SERIAL_JTAG_INTR_BUS_RESET | USB_SERIAL_JTAG_INTR_TOKEN_REC_IN_EP1;
+  intr_mask = USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY | USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT | USB_SERIAL_JTAG_INTR_BUS_RESET;
 #ifdef USB_SERIAL_JTAG_DTR_CHG_INT_ENA
   intr_mask |= USB_SERIAL_JTAG_DTR_CHG_INT_ENA | USB_SERIAL_JTAG_RTS_CHG_INT_ENA | USB_SERIAL_JTAG_SET_LINE_CODE_INT_ENA;
 #endif
