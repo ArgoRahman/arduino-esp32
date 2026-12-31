@@ -38,10 +38,12 @@ Scenarios covered:
   17. --help / -h                                  → exits 0, documents both flags
 """
 
+import hashlib
 import json
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -659,6 +661,100 @@ def test_19_no_fast_flash_flag():
                         not any(bd2.glob('*_flashed.bin')))
 
 
+def _make_partitions_bin(path: Path, entries: list[tuple[int, int, int, int, bytes]]) -> Path:
+    """Write a valid ESP32 binary partition table with MD5 and end marker."""
+    body = b''.join(
+        struct.pack('<2sBBII16sI', b'\xaa\x50', ptype, subtype, offset, size, name.ljust(16, b'\x00'), 0)
+        for ptype, subtype, offset, size, name in entries
+    )
+    md5_entry = b'\xeb\xeb' + b'\xff' * 14 + hashlib.md5(body).digest()
+    path.write_bytes(body + md5_entry + b'\xff' * 32)
+    return path
+
+
+def test_20_boot_app0_skipped_without_otadata():
+    section('Test 20 – boot_app0.bin skipped when partition table has no otadata')
+    with tempfile.TemporaryDirectory() as tmp:
+        bd = Path(tmp) / 'build'
+        pd = Path(tmp) / 'platform' / 'tools' / 'partitions'
+        bd.mkdir(); pd.mkdir(parents=True)
+        mock = make_mock_esptool(Path(tmp))
+
+        fake_binary(bd / 'sketch.bootloader.bin')
+        fake_binary(bd / 'sketch.bin')
+        fake_binary(pd / 'boot_app0.bin')
+        # Issue #13303 layout: nvs covers 0x9000..0x10000 with no otadata partition.
+        _make_partitions_bin(bd / 'sketch.partitions.bin', [
+            (0x01, 0x02, 0x9000, 0x7000, b'nvs'),
+            (0x00, 0x00, 0x10000, 0x3E0000, b'app0'),
+            (0x01, 0x03, 0x3F0000, 0x10000, b'coredump'),
+        ])
+
+        got, rc = run_flasher(mock, bd, *_upload_args(bd, pd))
+        assert_test('exit code 0', rc == 0)
+        assert_test('0xe000 removed from args', '0xe000' not in got, str(got))
+        assert_test('boot_app0.bin removed from args', all('boot_app0.bin' not in a for a in got), str(got))
+        assert_test('boot_app0_flashed.bin not created', not (bd / 'boot_app0_flashed.bin').exists())
+
+        # Second flash: --diff-with must match the 3 remaining binaries.
+        got2, rc2 = run_flasher(mock, bd, *_upload_args(bd, pd))
+        assert_test('second flash exit code 0', rc2 == 0)
+        dw_idx = got2.index('--diff-with')
+        refs = got2[dw_idx + 1:]
+        assert_test('3 diff entries (no boot_app0)', len(refs) == 3, str(refs))
+
+        # --no-fast-flash still skips boot_app0.bin when otadata is absent.
+        got3, rc3 = run_flasher(mock, bd, *_upload_args(bd, pd), extra_flasher_args=('--no-fast-flash',))
+        assert_test('--no-fast-flash exit code 0', rc3 == 0)
+        assert_test('--no-fast-flash also omits boot_app0.bin', all('boot_app0.bin' not in a for a in got3), str(got3))
+
+
+def test_21_boot_app0_relocated_to_otadata_offset():
+    section('Test 21 – boot_app0.bin relocated to otadata offset from partition table')
+    with tempfile.TemporaryDirectory() as tmp:
+        bd = Path(tmp) / 'build'
+        pd = Path(tmp) / 'platform' / 'tools' / 'partitions'
+        bd.mkdir(); pd.mkdir(parents=True)
+        mock = make_mock_esptool(Path(tmp))
+
+        fake_binary(bd / 'sketch.bootloader.bin')
+        fake_binary(bd / 'sketch.bin')
+        fake_binary(pd / 'boot_app0.bin')
+        _make_partitions_bin(bd / 'sketch.partitions.bin', [
+            (0x01, 0x02, 0x9000, 0x5000, b'nvs'),
+            (0x01, 0x00, 0x10000, 0x2000, b'otadata'),
+            (0x00, 0x10, 0x20000, 0x140000, b'app0'),
+        ])
+
+        got, rc = run_flasher(mock, bd, *_upload_args(bd, pd))
+        assert_test('exit code 0', rc == 0)
+        boot_idx = next(i for i, a in enumerate(got) if a.endswith('boot_app0.bin'))
+        assert_test('boot_app0 offset updated to 0x10000', got[boot_idx - 1] == '0x10000', str(got))
+
+
+def test_22_boot_app0_kept_at_standard_otadata_offset():
+    section('Test 22 – boot_app0.bin preserved when otadata is at 0xe000')
+    with tempfile.TemporaryDirectory() as tmp:
+        bd = Path(tmp) / 'build'
+        pd = Path(tmp) / 'platform' / 'tools' / 'partitions'
+        bd.mkdir(); pd.mkdir(parents=True)
+        mock = make_mock_esptool(Path(tmp))
+
+        fake_binary(bd / 'sketch.bootloader.bin')
+        fake_binary(bd / 'sketch.bin')
+        fake_binary(pd / 'boot_app0.bin')
+        _make_partitions_bin(bd / 'sketch.partitions.bin', [
+            (0x01, 0x02, 0x9000, 0x5000, b'nvs'),
+            (0x01, 0x00, 0xe000, 0x2000, b'otadata'),
+            (0x00, 0x10, 0x10000, 0x140000, b'app0'),
+        ])
+
+        got, rc = run_flasher(mock, bd, *_upload_args(bd, pd))
+        assert_test('exit code 0', rc == 0)
+        boot_idx = next(i for i, a in enumerate(got) if a.endswith('boot_app0.bin'))
+        assert_test('boot_app0 offset remains 0xe000', got[boot_idx - 1] == '0xe000', str(got))
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -683,6 +779,9 @@ _ALL_TESTS = [
     test_17_help_flag,
     test_18_boot_app0_always_skipped,
     test_19_no_fast_flash_flag,
+    test_20_boot_app0_skipped_without_otadata,
+    test_21_boot_app0_relocated_to_otadata_offset,
+    test_22_boot_app0_kept_at_standard_otadata_offset,
 ]
 
 if __name__ == '__main__':

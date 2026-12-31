@@ -8,12 +8,94 @@ from __future__ import annotations
 import argparse
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 # Hex-address pattern used by Arduino platform.txt to specify flash offsets.
 _HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]+$")
+
+_PARTITION_MAGIC = b"\xaa\x50"
+_PARTITION_MD5_MAGIC = b"\xeb\xeb"
+_PARTITION_END_MARKER = b"\xff" * 32
+_PARTITION_ENTRY_SIZE = 32
+_PARTITION_TYPE_DATA = 0x01
+_PARTITION_SUBTYPE_OTA = 0x00
+
+
+def _find_otadata_offset(partitions_bin: Path) -> tuple[bool, int | None]:
+    """Return (is_valid_table, otadata_offset) for a binary ESP32 partition table."""
+    try:
+        data = partitions_bin.read_bytes()
+    except OSError:
+        return False, None
+
+    if len(data) < _PARTITION_ENTRY_SIZE or data[:2] != _PARTITION_MAGIC:
+        return False, None
+
+    otadata_offset: int | None = None
+    for off in range(0, len(data), _PARTITION_ENTRY_SIZE):
+        entry = data[off : off + _PARTITION_ENTRY_SIZE]
+        if len(entry) != _PARTITION_ENTRY_SIZE:
+            return False, None
+        if entry == _PARTITION_END_MARKER:
+            return True, otadata_offset
+        if entry[:2] == _PARTITION_MD5_MAGIC:
+            continue
+        if entry[:2] != _PARTITION_MAGIC:
+            return False, None
+        _magic, ptype, subtype, part_offset, _size, _name, _flags = struct.unpack("<2sBBII16sI", entry)
+        if ptype == _PARTITION_TYPE_DATA and subtype == _PARTITION_SUBTYPE_OTA:
+            otadata_offset = part_offset
+
+    return False, None
+
+
+def _adjust_boot_app0_args(args: list[str]) -> list[str]:
+    """Relocate or drop boot_app0.bin to match the partition table's otadata entry."""
+    try:
+        wf_idx = args.index("write-flash")
+    except ValueError:
+        return args
+
+    boot_pair: tuple[int, int] | None = None
+    part_path: Path | None = None
+    i = wf_idx + 1
+    while i < len(args):
+        if _HEX_ADDR_RE.match(args[i]) and i + 1 < len(args):
+            p = Path(args[i + 1])
+            if p.name == "boot_app0.bin":
+                boot_pair = (i, i + 1)
+            elif p.name == "partitions.bin" or p.name.endswith(".partitions.bin"):
+                part_path = p
+            i += 2
+        else:
+            i += 1
+
+    if boot_pair is None or part_path is None:
+        return args
+
+    is_valid, otadata_offset = _find_otadata_offset(part_path)
+    if not is_valid:
+        return args
+
+    boot_offset_idx, boot_path_idx = boot_pair
+    if otadata_offset is None:
+        print(
+            f"flasher: no otadata partition in {part_path.name}; skipping boot_app0.bin.",
+            file=sys.stderr,
+        )
+        return args[:boot_offset_idx] + args[boot_path_idx + 1 :]
+
+    if int(args[boot_offset_idx], 0) != otadata_offset:
+        print(
+            f"flasher: relocating boot_app0.bin from {args[boot_offset_idx]} to {hex(otadata_offset)}.",
+            file=sys.stderr,
+        )
+        return args[:boot_offset_idx] + [hex(otadata_offset)] + args[boot_offset_idx + 1 :]
+
+    return args
 
 
 def _parse_flash_binaries(args: list[str]) -> list[Path] | None:
@@ -158,6 +240,19 @@ def _parse_flasher_args() -> tuple[str, Path | None, bool, list[str]]:
 def main() -> None:
     esptool, build_dir, no_fast_flash, esptool_args = _parse_flasher_args()
     binaries: list[Path] = []
+
+    # Keep boot_app0.bin aligned with the partition table's otadata entry so
+    # custom tables without otadata (or with a relocated otadata) are not
+    # corrupted. Skip when --diff-with is supplied explicitly so caller-provided
+    # diff entries stay index-aligned.
+    if "--diff-with" not in esptool_args:
+        try:
+            esptool_args = _adjust_boot_app0_args(esptool_args)
+        except Exception as e:
+            print(
+                f"flasher: warning: partition-table check failed ({e}); forwarding args unchanged.",
+                file=sys.stderr,
+            )
 
     # Only attempt fast reflash when not explicitly disabled, for write-flash
     # commands that do not already carry a --diff-with argument.

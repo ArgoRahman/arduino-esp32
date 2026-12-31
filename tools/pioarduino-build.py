@@ -65,6 +65,39 @@ def get_partition_table_csv(variants_dir):
     return variant_partitions if isfile(env.subst(variant_partitions)) else join(fwpartitions_dir, "default.csv")
 
 
+def get_boot_app0_image(partitions_csv_path, partitions_offset):
+    """Return the (offset, path) tuple for boot_app0.bin, or None if no otadata partition exists."""
+    boot_app0_path = join(FRAMEWORK_DIR, "tools", "partitions", "boot_app0.bin")
+    configured_offset = board_config.get("upload.arduino.boot_app0")
+    if configured_offset:
+        return (configured_offset, boot_app0_path)
+
+    csv_file = env.subst(partitions_csv_path)
+    if not isfile(csv_file):
+        return ("0xe000", boot_app0_path)
+
+    gen_part_spec = importlib.util.spec_from_file_location(
+        "gen_esp32part", join(FRAMEWORK_DIR, "tools", "gen_esp32part.py")
+    )
+    gen_part = importlib.util.module_from_spec(gen_part_spec)
+    gen_part_spec.loader.exec_module(gen_part)
+    gen_part.offset_part_table = int(str(partitions_offset), 0)
+
+    try:
+        with open(csv_file, "r", encoding="utf-8") as f:
+            table = gen_part.PartitionTable.from_csv(f.read())
+    except gen_part.InputError as err:
+        print("Warning! Could not parse `%s` to locate otadata (%s); skipping boot_app0.bin." % (csv_file, err))
+        return None
+
+    otadata = next(table.find_by_type("data", "ota"), None)
+    if otadata is None:
+        print("No otadata partition found in `%s`; skipping boot_app0.bin." % csv_file)
+        return None
+
+    return (hex(otadata.offset), boot_app0_path)
+
+
 def get_bootloader_image(variants_dir):
     bootloader_image_file = "bootloader.bin"
     if partitions_name.endswith("tinyuf2.csv"):
@@ -223,28 +256,34 @@ env.Prepend(LIBS=libs)
 # Process framework extra images
 #
 
+partitions_bin_offset = board_config.get("upload.arduino.partitions_bin", "0x8000")
+env.Replace(PARTITIONS_TABLE_CSV=get_partition_table_csv(variants_dir))
+
+flash_extra_images = [
+    (
+        (
+            "0x1000"
+            if build_mcu in ["esp32", "esp32s2"]
+            else ("0x2000" if build_mcu in ["esp32p4", "esp32c5", "esp32s31"] else "0x0000")
+        ),
+        get_bootloader_image(variants_dir),
+    ),
+    (
+        partitions_bin_offset,
+        join(env.subst("$BUILD_DIR"), "partitions.bin"),
+    ),
+]
+boot_app0_image = get_boot_app0_image("$PARTITIONS_TABLE_CSV", partitions_bin_offset)
+if boot_app0_image is not None:
+    flash_extra_images.append(boot_app0_image)
+flash_extra_images.extend(
+    (offset, join(FRAMEWORK_DIR, img)) for offset, img in board_config.get("upload.arduino.flash_extra_images", [])
+)
+
 env.Append(
     ELF2BINFLAGS=["--elf-sha256-offset", "0xb0"],
     LIBSOURCE_DIRS=[join(FRAMEWORK_DIR, "libraries")],
-    FLASH_EXTRA_IMAGES=[
-        (
-            (
-                "0x1000"
-                if build_mcu in ["esp32", "esp32s2"]
-                else ("0x2000" if build_mcu in ["esp32p4", "esp32c5", "esp32s31"] else "0x0000")
-            ),
-            get_bootloader_image(variants_dir),
-        ),
-        (
-            board_config.get("upload.arduino.partitions_bin", "0x8000"),
-            join(env.subst("$BUILD_DIR"), "partitions.bin"),
-        ),
-        (
-            board_config.get("upload.arduino.boot_app0", "0xe000"),
-            join(FRAMEWORK_DIR, "tools", "partitions", "boot_app0.bin"),
-        ),
-    ]
-    + [(offset, join(FRAMEWORK_DIR, img)) for offset, img in board_config.get("upload.arduino.flash_extra_images", [])],
+    FLASH_EXTRA_IMAGES=flash_extra_images,
 )
 
 # Add an extra UF2 image if the 'TinyUF2' partition is selected
@@ -254,8 +293,6 @@ if partitions_name.endswith("tinyuf2.csv") or board_config.get("upload.arduino.t
 #
 # Generate partition table
 #
-
-env.Replace(PARTITIONS_TABLE_CSV=get_partition_table_csv(variants_dir))
 
 partition_table = env.Command(
     join("$BUILD_DIR", "partitions.bin"),
