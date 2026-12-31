@@ -40,6 +40,7 @@ Each case first confirms the endpoint behaves correctly for a well-formed reques
 | `path_traversal` | `serveStatic()` must not serve files outside its configured root via `..` dot segments. |
 | `header_injection` | `sendHeader()` must drop CR, LF and NUL in the name and value, including a NUL that precedes CRLF (so `String::indexOf` cannot skip the guard). |
 | `arg_poison` | A completed field from an aborted, unauthenticated multipart request must not shadow a later request's named arguments. |
+| `request_header_parsing` | Invalid or conflicting `Content-Length` values and invalid/missing multipart boundaries return `400`, non-POST headers tolerate optional whitespace after `:`, and quoted boundaries preceded by other parameters still parse. |
 | `arg_flood` | An oversized query string (many `&` separators) must not trigger an unbounded allocation that resets the device. |
 | `upload_null_deref` | A non-multipart POST to an upload route must not dereference a null upload object. |
 | `regex_stack` | A long path against a `UriRegex` route with unbounded repetition must not exhaust the task stack. |

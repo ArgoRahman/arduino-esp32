@@ -21,6 +21,7 @@
 
 #include <Arduino.h>
 #include <esp32-hal-log.h>
+#include <limits>
 #include <new>
 #include "NetworkServer.h"
 #include "NetworkClient.h"
@@ -175,6 +176,92 @@ static LineStatus readLineWithLimit(NetworkClient &client, String &line, size_t 
   return LineStatus::TimedOut;
 }
 
+// Parse a trimmed Content-Length value (RFC 9110 Section 8.6):
+// one or more ASCII digits fitting in a non-negative int.
+static bool parseContentLength(const String &value, int &out) {
+  if (value.isEmpty()) {
+    return false;
+  }
+  uint64_t parsed = 0;
+  for (size_t i = 0; i < value.length(); ++i) {
+    char c = value[i];
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    parsed = parsed * 10 + (uint64_t)(c - '0');
+    if (parsed > (uint64_t)std::numeric_limits<int>::max()) {
+      return false;
+    }
+  }
+  out = (int)parsed;
+  return true;
+}
+
+// Extract the "boundary" parameter from a multipart Content-Type header value.
+// Accepts optional quotes and surrounding parameters (e.g. "; charset=utf-8").
+static bool parseMultipartBoundary(const String &headerValue, String &boundary) {
+  const int len = (int)headerValue.length();
+  int pos = headerValue.indexOf(';');
+  while (pos != -1 && pos < len) {
+    ++pos;
+    while (pos < len && (headerValue[pos] == ' ' || headerValue[pos] == '\t')) {
+      ++pos;
+    }
+    int nameStart = pos;
+    while (pos < len && headerValue[pos] != '=' && headerValue[pos] != ';') {
+      ++pos;
+    }
+    if (pos >= len || headerValue[pos] == ';') {
+      pos = (pos < len) ? pos : -1;
+      continue;
+    }
+    String name = headerValue.substring(nameStart, pos);
+    name.trim();
+    ++pos;  // skip '='
+    while (pos < len && (headerValue[pos] == ' ' || headerValue[pos] == '\t')) {
+      ++pos;
+    }
+    String val;
+    if (pos < len && headerValue[pos] == '"') {
+      ++pos;  // skip opening quote
+      while (pos < len && headerValue[pos] != '"') {
+        if (headerValue[pos] == '\\' && pos + 1 < len) {
+          ++pos;
+        }
+        val += headerValue[pos++];
+      }
+      if (pos >= len || headerValue[pos] != '"') {
+        return false;  // unterminated quote
+      }
+      ++pos;  // skip closing quote
+      while (pos < len && (headerValue[pos] == ' ' || headerValue[pos] == '\t')) {
+        ++pos;
+      }
+      if (pos < len && headerValue[pos] != ';') {
+        return false;  // trailing characters after quoted value
+      }
+    } else {
+      int valStart = pos;
+      while (pos < len && headerValue[pos] != ';') {
+        ++pos;
+      }
+      val = headerValue.substring(valStart, pos);
+      val.trim();
+    }
+    if (name.equalsIgnoreCase(F("boundary"))) {
+      if (val.isEmpty() || val.length() > 70) {  // RFC 2046: boundary length is 1..70
+        return false;
+      }
+      boundary = val;
+      return true;
+    }
+    if (pos >= len) {
+      break;
+    }
+  }
+  return false;
+}
+
 bool WebServer::_parseRequest(NetworkClient &client) {
   // Upload, raw and multipart field state all belong to a single request. Drop
   // anything left over from an earlier request on this connection so it cannot
@@ -281,6 +368,7 @@ bool WebServer::_parseRequest(NetworkClient &client) {
     String headerValue;
     bool isForm = false;
     bool isEncoded = false;
+    bool hasContentLength = false;
     //parse headers
     while (1) {
       switch (readLineWithLimit(client, req, WEBSERVER_MAX_LINE_LEN, headerPhaseStart, WEBSERVER_MAX_HEADER_WAIT)) {
@@ -308,16 +396,27 @@ bool WebServer::_parseRequest(NetworkClient &client) {
           isForm = false;
           isEncoded = true;
         } else if (headerValue.startsWith(F("multipart/"))) {
-          boundaryStr = headerValue.substring(headerValue.indexOf('=') + 1);
-          boundaryStr.replace("\"", "");
-          if (boundaryStr.length() > 70) {  // RFC 2046: max boundary length is 70
-            log_e("Invalid boundary length: %s", boundaryStr.c_str());
+          if (!parseMultipartBoundary(headerValue, boundaryStr)) {
+            log_e("Invalid or missing multipart boundary: %s", headerValue.c_str());
+            sendErrorResponse(client, "400 Bad Request");
             return false;
           }
           isForm = true;
         }
       } else if (headerName.equalsIgnoreCase(F("Content-Length"))) {
-        _clientContentLength = headerValue.toInt();
+        int contentLength = 0;
+        if (!parseContentLength(headerValue, contentLength)) {
+          log_e("Invalid Content-Length: %s", headerValue.c_str());
+          sendErrorResponse(client, "400 Bad Request");
+          return false;
+        }
+        if (hasContentLength && contentLength != _clientContentLength) {
+          log_e("Conflicting Content-Length headers: %d vs %d", _clientContentLength, contentLength);
+          sendErrorResponse(client, "400 Bad Request");
+          return false;
+        }
+        hasContentLength = true;
+        _clientContentLength = contentLength;
       } else if (headerName.equalsIgnoreCase(F("Host"))) {
         _hostHeader = headerValue;
       }
@@ -401,7 +500,8 @@ bool WebServer::_parseRequest(NetworkClient &client) {
         break;
       }
       headerName = req.substring(0, headerDiv);
-      headerValue = req.substring(headerDiv + 2);
+      headerValue = req.substring(headerDiv + 1);
+      headerValue.trim();
       _collectHeader(headerName.c_str(), headerValue.c_str());
 
       if (headerName.equalsIgnoreCase("Host")) {
@@ -655,7 +755,11 @@ bool WebServer::_parseForm(NetworkClient &client, const String &boundary, uint32
           }
           while (line.length() > 0) {
             if (line.length() > (size_t)12 && line.substring(0, 12).equalsIgnoreCase(FPSTR(Content_Type))) {
-              argType = line.substring(line.indexOf(':') + 2);
+              int colon = line.indexOf(':');
+              if (colon != -1) {
+                argType = line.substring(colon + 1);
+                argType.trim();
+              }
             }
             //skip over any other headers
             if (readLineWithLimit(client, line, WEBSERVER_MAX_LINE_LEN) != LineStatus::Ok) {

@@ -2190,6 +2190,79 @@ void runSseTests() {
   testSseLegacy();
 }
 
+// Validate strict Content-Length checking, RFC 9110 header whitespace trimming
+// on non-POST requests, and multipart boundary parameter extraction.
+void testRequestHeaderParsing() {
+  Serial.println("[CLIENT] Testing request_header_parsing");
+
+  // Non-POST headers with no space after ':' or with trailing OWS.
+  String inspectResp = http_raw("GET /inspect HTTP/1.1\r\nHost:example.com\r\nX-Trace:\tval  \r\nConnection: close\r\n\r\n", TEST_TIMEOUT, false);
+  String inspectBody = get_body(inspectResp);
+  if (get_status_code(inspectResp) != 200 || inspectField(inspectBody, "HOST") != "example.com" || inspectField(inspectBody, "XTRACE") != "val") {
+    report("request_header_parsing", false, "non-POST header OWS mismatch");
+    return;
+  }
+
+  // Invalid or conflicting Content-Length headers must return 400.
+  const char *badContentLengths[] = {"-1", "abc", "999999999999"};
+  for (size_t i = 0; i < sizeof(badContentLengths) / sizeof(badContentLengths[0]); ++i) {
+    String req = "POST /args HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ";
+    req += badContentLengths[i];
+    req += "\r\nConnection: close\r\n\r\n";
+    if (get_status_code(http_raw(req, TEST_TIMEOUT, false)) != 400) {
+      report("request_header_parsing", false, badContentLengths[i]);
+      return;
+    }
+  }
+  String conflictCl =
+    "POST /args HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+    "Content-Length: 3\r\nContent-Length: 5\r\nConnection: close\r\n\r\na=1";
+  if (get_status_code(http_raw(conflictCl, TEST_TIMEOUT, false)) != 400) {
+    report("request_header_parsing", false, "conflicting Content-Length accepted");
+    return;
+  }
+
+  // Identical duplicate Content-Length headers remain accepted (RFC 9110).
+  String dupCl =
+    "POST /args HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+    "Content-Length: 3\r\nContent-Length: 3\r\nConnection: close\r\n\r\na=1";
+  String dupResp = http_raw(dupCl, TEST_TIMEOUT, false);
+  if (get_status_code(dupResp) != 200 || get_body(dupResp) != "1") {
+    report("request_header_parsing", false, "identical duplicate Content-Length rejected");
+    return;
+  }
+
+  // Missing, empty, or over-length (>70) multipart boundaries must return 400.
+  String overLenBoundary = "multipart/form-data; boundary=";
+  for (int i = 0; i < 71; ++i) {
+    overLenBoundary += 'b';
+  }
+  const char *badMultipartTypes[] = {"multipart/form-data", "multipart/form-data; boundary=", overLenBoundary.c_str()};
+  for (size_t i = 0; i < sizeof(badMultipartTypes) / sizeof(badMultipartTypes[0]); ++i) {
+    String req = "POST /edit HTTP/1.1\r\nHost: x\r\nContent-Type: ";
+    req += badMultipartTypes[i];
+    req += "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    if (get_status_code(http_raw(req, TEST_TIMEOUT, false)) != 400) {
+      report("request_header_parsing", false, "invalid multipart Content-Type accepted");
+      return;
+    }
+  }
+
+  // Quoted boundary preceded by another parameter must still parse.
+  const String mpBody = "--b1\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--b1--\r\n";
+  String mpReq = "POST /edit HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; charset=utf-8; boundary=\"b1\"\r\nContent-Length: ";
+  mpReq += String(mpBody.length());
+  mpReq += "\r\nConnection: close\r\n\r\n";
+  mpReq += mpBody;
+  String mpResp = http_raw(mpReq, TEST_TIMEOUT, false);
+  if (get_status_code(mpResp) != 200 || get_body(mpResp) != "UPLOAD_OK") {
+    report("request_header_parsing", false, "valid multipart with quoted boundary failed");
+    return;
+  }
+
+  report("request_header_parsing", true);
+}
+
 void runTests() {
   runStreamTests();
   runDerivedTests();
@@ -2224,6 +2297,7 @@ void runTests() {
   survivalTest("upload_null_deref", attackUploadNullDeref);
 
   testArgPoison();
+  testRequestHeaderParsing();
 
   // Checks that, on a vulnerable build, crash or hang the server task. Each one
   // re-baselines the server boot id first, so they are independently meaningful

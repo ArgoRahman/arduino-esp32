@@ -106,6 +106,7 @@ def test_webserver(dut, ci_job_id):
         # Checks that crash or hang the server task on a vulnerable build
         ("upload_null_deref", 45),  # report 4: before multipart (masks null upload)
         ("arg_poison", 20),  # report 8: aborted multipart poisons later args
+        ("request_header_parsing", 20),  # strict Content-Length, header OWS, multipart boundary
         ("arg_flood", 45),  # report 3: query-separator allocation amplification
         ("regex_stack", 60),  # report 7: UriRegex stack exhaustion
         ("regex_backtrack", 60),  # report 7: UriRegex catastrophic backtracking
